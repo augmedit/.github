@@ -73,10 +73,15 @@ jobs:
               WI_STATE=$(jq -r '.fields["System.State"] // "Unknown"' /tmp/wi_${ID}.json)
               echo "AB#${ID} exists: type='${WI_TYPE}', state='${WI_STATE}'"
 
-              case "${WI_TYPE}" in
-                Task|"Product Backlog Item"|Bug|"User Story"|Issue|Feature|Epic) ;;
-                *) echo "::warning::AB#${ID} type '${WI_TYPE}' not in expected set (Task/PBI/Bug)." ;;
-              esac
+              if [[ "${WI_TYPE}" != "Task" ]]; then
+                echo "::error::AB#${ID} is a '${WI_TYPE}', not a Task. PRs must link to a Task."
+                continue
+              fi
+
+              if [[ "${WI_STATE,,}" == "done" ]]; then
+                echo "::error::AB#${ID} is already in state '${WI_STATE}'. The Task must not be Done yet."
+                continue
+              fi
 
               if [[ "${REQUIRE_LINK}" == "true" ]]; then
                 LINK_PRESENT=$(jq -r '
