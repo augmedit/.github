@@ -1,0 +1,117 @@
+name: Azure Boards Link Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  verify-azure-boards-link:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Verify PR links to a valid Azure Boards work item
+        env:
+          AZDO_ORG: ${{ vars.AZURE_DEVOPS_ORG }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REQUIRE_LINK: "true"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${AZDO_ORG}" ]]; then
+            echo "::error::Missing AZURE_DEVOPS_ORG variable at org level."
+            exit 1
+          fi
+
+          ADO_RESOURCE="499b84ac-1321-427f-aa17-267ca6975798"
+          ACCESS_TOKEN=$(az account get-access-token \
+            --resource "${ADO_RESOURCE}" \
+            --query accessToken -o tsv)
+
+          if [[ -z "${ACCESS_TOKEN}" ]]; then
+            echo "::error::Failed to obtain Azure DevOps access token via OIDC."
+            exit 1
+          fi
+
+          HAYSTACK="${PR_TITLE}"$'\n'"${PR_BODY}"
+
+          IDS=$(echo "$HAYSTACK" | grep -oiE 'AB#[0-9]+' | grep -oE '[0-9]+' | sort -u || true)
+
+          if [[ -z "$IDS" ]]; then
+            echo "::error::No Azure Boards reference found. PR title or description must contain 'AB#<id>' (e.g. AB#1234)."
+            exit 1
+          fi
+
+          echo "Found work item id(s): $(echo $IDS | tr '\n' ' ')"
+
+          VALID_COUNT=0
+
+          for ID in $IDS; do
+            echo "----"
+            echo "Checking AB#${ID} ..."
+
+            URL="https://dev.azure.com/${AZDO_ORG}/_apis/wit/workitems/${ID}?\$expand=relations&api-version=7.1"
+            HTTP_CODE=$(curl -sS -o /tmp/wi_${ID}.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+              -H "Accept: application/json" "$URL" || echo "000")
+
+            if [[ "$HTTP_CODE" == "200" ]]; then
+              WI_TYPE=$(jq -r '.fields["System.WorkItemType"] // "Unknown"' /tmp/wi_${ID}.json)
+              WI_STATE=$(jq -r '.fields["System.State"] // "Unknown"' /tmp/wi_${ID}.json)
+              echo "AB#${ID} exists: type='${WI_TYPE}', state='${WI_STATE}'"
+
+              case "${WI_TYPE}" in
+                Task|"Product Backlog Item"|Bug|"User Story"|Issue|Feature|Epic) ;;
+                *) echo "::warning::AB#${ID} type '${WI_TYPE}' not in expected set (Task/PBI/Bug)." ;;
+              esac
+
+              if [[ "${REQUIRE_LINK}" == "true" ]]; then
+                LINK_PRESENT=$(jq -r '
+                  ([.relations[]?
+                    | select(.rel == "ArtifactLink")
+                    | select((.attributes.name // "") | test("GitHub Pull Request"; "i"))
+                  ] | length) > 0' /tmp/wi_${ID}.json)
+
+                if [[ "${LINK_PRESENT}" == "true" ]]; then
+                  echo "AB#${ID} has a GitHub Pull Request artifact link (integration working)."
+                else
+                  echo "::error::AB#${ID} exists but has no GitHub Pull Request link. Link this PR in Azure Boards (verifies the GitHub <-> Azure DevOps connection)."
+                  continue
+                fi
+              fi
+
+              VALID_COUNT=$((VALID_COUNT+1))
+
+            elif [[ "$HTTP_CODE" == "404" ]]; then
+              echo "::error::AB#${ID} does not exist in Azure DevOps org '${AZDO_ORG}'."
+            elif [[ "$HTTP_CODE" == "401" || "$HTTP_CODE" == "203" ]]; then
+              echo "::error::Azure DevOps auth failed (HTTP ${HTTP_CODE}). Service principal not added to the Azure DevOps org, or OIDC token rejected."
+              exit 1
+            elif [[ "$HTTP_CODE" == "403" ]]; then
+              echo "::error::Azure DevOps authorized but forbidden (HTTP 403). Service principal lacks Boards/work item read permission."
+              exit 1
+            else
+              echo "::error::Unexpected response for AB#${ID}: HTTP ${HTTP_CODE}"
+              cat /tmp/wi_${ID}.json || true
+            fi
+          done
+
+          echo "===="
+          if [[ "$VALID_COUNT" -lt 1 ]]; then
+            echo "::error::No valid, linked Azure Boards work item found. Cannot merge."
+            exit 1
+          fi
+          echo "Passed: ${VALID_COUNT} valid work item link(s)."
