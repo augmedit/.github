@@ -8,10 +8,20 @@
 
 AB#1234
 
-## Summary
+<Summary in one or two sentences>
 
-<!-- What does this PR change and why? -->
+## Changes
 
-## Checklist
+- <Added ...>
+- <Changed ...>
+- <Removed ...>
 
-- [ ] Linked to an Azure Boards work item above (AB#<id>)
+## Tests
+
+<How the changes were verified>
+<Screenshots for UI changes>
+
+## Notes (optional)
+- Review notes
+- Out of scope / further changes
+- Dependencies
